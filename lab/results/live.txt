@@ -1,0 +1,9 @@
+Command: python lab/src/live_demo.py --model gemini-3.5-flash-lite
+Provider: gemini | Model: gemini-3.5-flash-lite | Live enabled: True
+
+| Run     | Agent    | Mode    |   Agent tokens |   Prompt tokens |   Recall | Leaked old/noise?   |   Memory (bytes) |   Latency (ms) | Recall response (preview)                                                                                                        |
+|---------|----------|---------|----------------|-----------------|----------|---------------------|------------------|----------------|----------------------------------------------------------------------------------------------------------------------------------|
+| offline | Baseline | offline |            142 |             208 |        0 | No                  |                0 |            0.7 | Mình chưa có thông tin đó trong phiên hội thoại hiện tại.                                                                        |
+| offline | Advanced | offline |            145 |             295 |        1 | No                  |              111 |           44.8 | Theo hồ sơ mình nhớ: Tên: Minh Thư; Nơi ở hiện tại: Huế; Nghề nghiệp hiện tại: MLOps engineer.                                   |
+| live    | Baseline | live    |            231 |             366 |        0 | No                  |                0 |         4116.3 | Dựa trên thông tin trong phiên hội thoại hiện tại, tôi chưa biết tên, nơi sinh sống và nghề nghiệp của bạn vì bạn chưa cung cấp. |
+| live    | Advanced | live    |            245 |             659 |        1 | No                  |              111 |         5696.7 | Chào Minh Thư! Bạn tên là Minh Thư, hiện đang sống ở Huế và làm nghề MLOps engineer.                                             |

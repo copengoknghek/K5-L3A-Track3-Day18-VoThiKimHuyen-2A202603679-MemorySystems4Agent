@@ -45,6 +45,39 @@ _RETRACTION_PATTERNS = [
     r"\bthông tin cũ\b",
 ]
 
+_LOW_CONFIDENCE_PATTERNS = [
+    r"\bcó lẽ\b",
+    r"\bhình như\b",
+    r"\bchắc là\b",
+    r"\bnghe nói\b",
+    r"\bchưa chắc\b",
+    r"\bkhông chắc\b",
+    r"\bcó thể sẽ\b",
+    r"\bđang cân nhắc\b",
+    r"\bdự định\b",
+    r"\btạm thời\b",
+]
+
+_HIGH_CONFIDENCE_PATTERNS = [
+    r"\bchắc chắn\b",
+    r"\bhiện tại\b",
+    r"\bchính thức\b",
+    r"\bđính chính\b",
+    r"\bvẫn là\b",
+    r"\bchuyển sang\b",
+    r"\bđổi sang\b",
+]
+
+
+def _estimate_clause_confidence(clause: str) -> float:
+    """Bonus B1: estimate confidence in [0.0, 1.0] for an extracted fact clause."""
+    lowered = clause.lower()
+    if any(re.search(pat, lowered) for pat in _LOW_CONFIDENCE_PATTERNS):
+        return 0.45
+    if any(re.search(pat, lowered) for pat in _HIGH_CONFIDENCE_PATTERNS):
+        return 0.95
+    return 0.85
+
 
 def _normalize_whitespace(text: str) -> str:
     return normalize_text(text)
@@ -246,30 +279,29 @@ class UserProfileStore:
         self.write_text(user_id, new_content)
         return new_content
 
+    def remove_fact(self, user_id: str, field_key: str) -> bool:
+        """Xóa một fact dạng bullet khỏi hồ sơ; trả True nếu có xóa."""
+        current = self.read_text(user_id)
+        if not current:
+            return False
+        label = PROFILE_FIELDS.get(field_key, field_key)
+        prefix = f"- {label}:"
+        lines = current.splitlines()
+        kept = [line for line in lines if not line.startswith(prefix)]
+        if len(kept) == len(lines):
+            return False
+        new_content = "\n".join(kept).strip()
+        self.write_text(user_id, (new_content + "\n") if new_content else "")
+        return True
 
-def extract_profile_updates(message: str) -> dict[str, str]:
-    """TODO CP1: convert raw user text into stable profile facts.
 
-    Field cần nhớ: xem `PROFILE_FIELDS` ở đầu file.
-
-    Không cần viết regex cho mọi cách nói. Hai hướng đều hợp lệ:
-    - đơn giản: giữ các câu khẳng định ổn định (bỏ câu hỏi) làm "ghi chú", recall bằng từ khoá
-    - có cấu trúc (bonus): tách thành field theo `PROFILE_FIELDS`
-
-    Có thể dùng helper cho sẵn trong `vi_text.py`: `normalize_text()`, `split_sentences()`,
-    `find_known_locations()`.
-
-    Pseudocode:
-    1. Tách câu, bỏ câu hỏi.
-    2. Lấy fact từ câu khẳng định; cẩn thận với đính chính ("không còn...", "giờ chuyển sang...")
-       và nhiễu ("chỉ là câu đùa", "chỉ là nơi đi họp").
-    3. Return only the facts that are confidently present in the message.
-    """
+def extract_profile_updates_with_confidence(message: str) -> dict[str, tuple[str, float]]:
+    """Bonus B1: extract stable profile facts along with a heuristic confidence score in [0, 1]."""
     cleaned_message = _normalize_whitespace(message)
     if not cleaned_message:
         return {}
 
-    updates: dict[str, str] = {}
+    updates: dict[str, tuple[str, float]] = {}
 
     field_patterns: dict[str, list[str]] = {
         "name": [
@@ -312,6 +344,8 @@ def extract_profile_updates(message: str) -> dict[str, str]:
             if not clause or _is_question(clause) or _has_noise_or_retraction(clause):
                 continue
 
+            confidence = _estimate_clause_confidence(clause)
+
             # Prefer canonical known location right after the location cue in this clause.
             clause_has_known_location = False
             cue_match = location_cues.search(clause)
@@ -319,10 +353,10 @@ def extract_profile_updates(message: str) -> dict[str, str]:
                 found_locations = find_known_locations(clause)
                 after_cue = [(loc, pos) for loc, pos in found_locations if pos >= cue_match.end() - 1]
                 if after_cue:
-                    updates["location"] = after_cue[0][0]
+                    updates["location"] = (after_cue[0][0], confidence)
                     clause_has_known_location = True
                 elif found_locations:
-                    updates["location"] = found_locations[-1][0]
+                    updates["location"] = (found_locations[-1][0], confidence)
                     clause_has_known_location = True
 
             for field_name, patterns in field_patterns.items():
@@ -333,10 +367,36 @@ def extract_profile_updates(message: str) -> dict[str, str]:
                     if m:
                         val = _clean_extracted_value(field_name, m.group(1))
                         if val and not _has_noise_or_retraction(val):
-                            updates[field_name] = val
+                            updates[field_name] = (val, confidence)
                             break
 
     return updates
+
+
+def extract_profile_updates(message: str, min_confidence: float = 0.0) -> dict[str, str]:
+    """TODO CP1: convert raw user text into stable profile facts.
+
+    Field cần nhớ: xem `PROFILE_FIELDS` ở đầu file.
+
+    Không cần viết regex cho mọi cách nói. Hai hướng đều hợp lệ:
+    - đơn giản: giữ các câu khẳng định ổn định (bỏ câu hỏi) làm "ghi chú", recall bằng từ khoá
+    - có cấu trúc (bonus): tách thành field theo `PROFILE_FIELDS`
+
+    Có thể dùng helper cho sẵn trong `vi_text.py`: `normalize_text()`, `split_sentences()`,
+    `find_known_locations()`.
+
+    Pseudocode:
+    1. Tách câu, bỏ câu hỏi.
+    2. Lấy fact từ câu khẳng định; cẩn thận với đính chính ("không còn...", "giờ chuyển sang...")
+       và nhiễu ("chỉ là câu đùa", "chỉ là nơi đi họp").
+    3. Return only the facts that are confidently present in the message.
+    """
+    scored = extract_profile_updates_with_confidence(message)
+    return {
+        field_key: value
+        for field_key, (value, confidence) in scored.items()
+        if confidence >= min_confidence
+    }
 
 
 def summarize_messages(messages: list[dict[str, str]], max_items: int = 6) -> str:
@@ -435,3 +495,66 @@ class CompactMemoryManager:
         # TODO CP1: return number of compactions for this thread.
         thread = self._ensure_thread(thread_id)
         return int(thread.get("compactions", 0))
+
+
+@dataclass
+class FactDecayEntry:
+    last_seen_turn: int
+    access_count: int = 1
+
+
+@dataclass
+class MemoryDecayTracker:
+    """Bonus B2: deterministic turn-based memory decay tracker for persistent facts."""
+
+    decay_rate: float = 0.08
+    reinforcement_bonus: float = 0.05
+    entries: dict[str, dict[str, FactDecayEntry]] = field(default_factory=dict)
+
+    def record(self, user_id: str, field_key: str, turn_index: int) -> None:
+        user_entries = self.entries.setdefault(user_id, {})
+        existing = user_entries.get(field_key)
+        if existing is None:
+            user_entries[field_key] = FactDecayEntry(last_seen_turn=turn_index, access_count=1)
+        else:
+            existing.last_seen_turn = max(existing.last_seen_turn, turn_index)
+            existing.access_count += 1
+
+    def strength(self, user_id: str, field_key: str, current_turn: int) -> float:
+        entry = self.entries.get(user_id, {}).get(field_key)
+        if entry is None:
+            return 0.0
+        stale_turns = max(0, current_turn - entry.last_seen_turn)
+        base = max(0.0, 1.0 - self.decay_rate * stale_turns)
+        boost = self.reinforcement_bonus * min(entry.access_count - 1, 4)
+        return round(min(1.0, base + boost), 4)
+
+    def expired_fields(
+        self,
+        user_id: str,
+        current_turn: int,
+        max_stale_turns: int,
+        min_strength: float = 0.4,
+    ) -> list[str]:
+        user_entries = self.entries.get(user_id, {})
+        expired: list[str] = []
+        for field_key, entry in list(user_entries.items()):
+            stale_turns = max(0, current_turn - entry.last_seen_turn)
+            if stale_turns > max_stale_turns or self.strength(user_id, field_key, current_turn) < min_strength:
+                expired.append(field_key)
+        return expired
+
+    def prune_store(
+        self,
+        store: UserProfileStore,
+        user_id: str,
+        current_turn: int,
+        max_stale_turns: int,
+        min_strength: float = 0.4,
+    ) -> list[str]:
+        removed: list[str] = []
+        for field_key in self.expired_fields(user_id, current_turn, max_stale_turns, min_strength):
+            if store.remove_fact(user_id, field_key):
+                removed.append(field_key)
+            self.entries.get(user_id, {}).pop(field_key, None)
+        return removed

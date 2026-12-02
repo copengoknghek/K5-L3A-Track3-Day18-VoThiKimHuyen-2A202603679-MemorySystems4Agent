@@ -7,11 +7,12 @@ from config import LabConfig, load_config
 from memory_store import (
     PROFILE_FIELDS,
     CompactMemoryManager,
+    MemoryDecayTracker,
     UserProfileStore,
     estimate_tokens,
     extract_profile_updates,
 )
-from model_provider import build_chat_model
+from model_provider import build_chat_model, input_tokens_from_usage, message_text, turn_messages
 from vi_text import normalize_text
 
 
@@ -41,11 +42,17 @@ class AdvancedAgent:
         self.thread_tokens: dict[str, int] = {}
         self.thread_prompt_tokens: dict[str, int] = {}
         self._scoped_threads_by_id: dict[str, set[str]] = {}
+        self.decay_tracker = MemoryDecayTracker()
+        self._user_turn_counters: dict[str, int] = {}
 
         # (Tuỳ chọn, bonus) bật live mode khi config cho phép, ví dụ:
         # if not force_offline and self.config.live_mode:
         #     self.langchain_agent = self._maybe_build_langchain_agent()
-        self.langchain_agent = None
+        self.langchain_agent = (
+            self._maybe_build_langchain_agent()
+            if (not force_offline and self.config.live_mode)
+            else None
+        )
 
     def _scoped_thread_id(self, user_id: str, thread_id: str) -> str:
         scoped = f"{user_id}::{thread_id}"
@@ -59,6 +66,8 @@ class AdvancedAgent:
         - trả về `dict` có ít nhất key `"response"` (str): câu trả lời của agent
         - có thể thêm key khác, ví dụ `"prompt_tokens"`, `"mode"`
         """
+        if self.langchain_agent is not None and not self.force_offline:
+            return self._reply_live(user_id, thread_id, message)
         return self._reply_offline(user_id, thread_id, message)
 
     def token_usage(self, thread_id: str) -> int:
@@ -87,9 +96,13 @@ class AdvancedAgent:
         5. Generate a response that can answer long-term recall questions.
         6. Append the assistant reply and update token counters.
         """
-        updates = extract_profile_updates(message)
+        turn_index = self._user_turn_counters.get(user_id, 0) + 1
+        self._user_turn_counters[user_id] = turn_index
+
+        updates = extract_profile_updates(message, min_confidence=self.config.confidence_threshold)
         for field_key, value in updates.items():
             self.profile_store.upsert_fact(user_id, field_key, value)
+            self.decay_tracker.record(user_id, field_key, turn_index)
 
         scoped_thread = self._scoped_thread_id(user_id, thread_id)
         self.compact_memory.append(scoped_thread, "user", message)
@@ -215,6 +228,72 @@ class AdvancedAgent:
         ]
         return "Theo hồ sơ mình nhớ: " + "; ".join(all_parts) + "."
 
+    def prune_decayed_facts(
+        self,
+        user_id: str,
+        max_stale_turns: int,
+        current_turn: int | None = None,
+        min_strength: float = 0.4,
+    ) -> list[str]:
+        """Bonus B2: deterministically prune stale facts from User.md."""
+        turn = self._user_turn_counters.get(user_id, 0) if current_turn is None else current_turn
+        return self.decay_tracker.prune_store(
+            self.profile_store,
+            user_id=user_id,
+            current_turn=turn,
+            max_stale_turns=max_stale_turns,
+            min_strength=min_strength,
+        )
+
+    def _reply_live(self, user_id: str, thread_id: str, message: str) -> dict[str, Any]:
+        """Bonus B3: live path using LangChain chat model + persistent User.md + compact memory."""
+        turn_index = self._user_turn_counters.get(user_id, 0) + 1
+        self._user_turn_counters[user_id] = turn_index
+
+        updates = extract_profile_updates(message, min_confidence=self.config.confidence_threshold)
+        for field_key, value in updates.items():
+            self.profile_store.upsert_fact(user_id, field_key, value)
+            self.decay_tracker.record(user_id, field_key, turn_index)
+
+        scoped_thread = self._scoped_thread_id(user_id, thread_id)
+        self.compact_memory.append(scoped_thread, "user", message)
+
+        profile_text = self.profile_store.read_text(user_id)
+        ctx = self.compact_memory.context(scoped_thread)
+        summary = str(ctx.get("summary", ""))
+        recent_messages: list[dict[str, str]] = list(ctx.get("messages", []))  # type: ignore[arg-type]
+
+        system_prompt = (
+            "Bạn là trợ lý AI có bộ nhớ dài hạn. Trả lời ngắn gọn, chính xác bằng tiếng Việt "
+            "dựa trên hồ sơ người dùng (User.md) và ngữ cảnh hội thoại.\n\n"
+            f"=== USER PROFILE ===\n{profile_text or '(trống)'}\n\n"
+            f"=== COMPACT SUMMARY ===\n{summary or '(trống)'}"
+        )
+        lc_messages = [("system", system_prompt)] + [
+            (m["role"], m["content"]) for m in recent_messages
+        ]
+
+        ai_msg = self.langchain_agent.invoke(lc_messages)
+        reply_text = message_text(ai_msg).strip() or "Mình đã ghi nhận."
+        self.compact_memory.append(scoped_thread, "assistant", reply_text)
+
+        provider_input_tokens = input_tokens_from_usage([ai_msg])
+        prompt_tokens = (
+            provider_input_tokens
+            if provider_input_tokens is not None
+            else self._estimate_prompt_context_tokens(user_id, scoped_thread)
+        )
+        turn_tokens = estimate_tokens(message) + estimate_tokens(reply_text)
+        self.thread_tokens[thread_id] = self.thread_tokens.get(thread_id, 0) + turn_tokens
+        self.thread_prompt_tokens[thread_id] = self.thread_prompt_tokens.get(thread_id, 0) + prompt_tokens
+
+        return {
+            "response": reply_text,
+            "prompt_tokens": prompt_tokens,
+            "turn_tokens": turn_tokens,
+            "mode": "live",
+        }
+
     def _maybe_build_langchain_agent(self):
         """TUỲ CHỌN (bonus live mode) — bỏ qua được nếu chỉ làm offline.
 
@@ -228,5 +307,4 @@ class AdvancedAgent:
         - dynamic prompt that injects profile memory
         - summarization middleware for long threads
         """
-
-        raise NotImplementedError
+        return build_chat_model(self.config.model)

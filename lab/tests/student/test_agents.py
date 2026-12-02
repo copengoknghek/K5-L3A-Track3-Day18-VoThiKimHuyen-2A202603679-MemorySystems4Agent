@@ -153,3 +153,49 @@ def test_correction_noise_and_user_isolation_outside_dataset(tmp_path: Path) -> 
     ans_u2 = _norm(agent.reply("u2", "s3", "Mình tên gì và ở đâu?")["response"])
     assert "hoàng nam" in ans_u2 and "vũng tàu" in ans_u2
     assert "minh thư" not in ans_u2 and "cần thơ" not in ans_u2
+
+
+def test_bonus_confidence_threshold_filters_uncertain_facts(tmp_path: Path) -> None:
+    """Bonus B1: compare strict (0.7) vs permissive (0.3) confidence threshold."""
+    strict_cfg = replace(make_config(tmp_path / "strict"), confidence_threshold=0.7)
+    permissive_cfg = replace(make_config(tmp_path / "permissive"), confidence_threshold=0.3)
+
+    strict_agent = AdvancedAgent(strict_cfg, force_offline=True)
+    permissive_agent = AdvancedAgent(permissive_cfg, force_offline=True)
+
+    for agent in (strict_agent, permissive_agent):
+        agent.reply("user_conf", "t1", "Mình đang sống ở Huế.")
+        agent.reply("user_conf", "t1", "Có lẽ mình sẽ sống ở Đà Lạt.")
+
+    strict_ans = _norm(strict_agent.reply("user_conf", "t2", "Hiện tại mình ở đâu?")["response"])
+    permissive_ans = _norm(permissive_agent.reply("user_conf", "t2", "Hiện tại mình ở đâu?")["response"])
+
+    assert "huế" in strict_ans and "đà lạt" not in strict_ans
+    assert "đà lạt" in permissive_ans
+
+
+def test_bonus_memory_decay_prunes_stale_facts_deterministically(tmp_path: Path) -> None:
+    """Bonus B2: verify deterministic turn-based memory decay prunes stale facts and keeps reinforced facts."""
+    cfg = make_config(tmp_path)
+    agent = AdvancedAgent(cfg, force_offline=True)
+
+    agent.reply("user_decay", "t1", "Mình tên là Bảo Ngọc. Mình đang sống ở Huế. Đồ uống yêu thích là trà đào.")
+    size_before = agent.memory_file_size("user_decay")
+    assert size_before > 0
+
+    # Simulate later turns where only location is reinforced.
+    for _ in range(6):
+        agent.reply("user_decay", "t1", "Hôm nay mình tiếp tục làm bài lab.")
+    agent.reply("user_decay", "t1", "Mình vẫn ở Huế.")
+
+    # At turn 10 with max_stale_turns=5, location (last seen turn 8) survives; name & favorite_drink (turn 1) decay.
+    removed = agent.prune_decayed_facts("user_decay", max_stale_turns=5, current_turn=10)
+    assert "name" in removed and "favorite_drink" in removed
+    assert "location" not in removed
+
+    size_after = agent.memory_file_size("user_decay")
+    assert size_after < size_before
+
+    ans = _norm(agent.reply("user_decay", "t2", "Mình ở đâu và đồ uống yêu thích là gì?")["response"])
+    assert "huế" in ans
+    assert "trà đào" not in ans

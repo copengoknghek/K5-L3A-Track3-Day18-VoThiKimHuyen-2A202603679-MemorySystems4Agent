@@ -5,7 +5,7 @@ from typing import Any
 
 from config import LabConfig, load_config
 from memory_store import PROFILE_FIELDS, estimate_tokens, extract_profile_updates
-from model_provider import build_chat_model
+from model_provider import build_chat_model, input_tokens_from_usage, message_text
 from vi_text import normalize_text
 
 
@@ -33,7 +33,11 @@ class BaselineAgent:
         # (Tuỳ chọn, bonus) bật live mode khi config cho phép, ví dụ:
         # if not force_offline and self.config.live_mode:
         #     self.langchain_agent = self._maybe_build_langchain_agent()
-        self.langchain_agent = None
+        self.langchain_agent = (
+            self._maybe_build_langchain_agent()
+            if (not force_offline and self.config.live_mode)
+            else None
+        )
 
     def reply(self, user_id: str, thread_id: str, message: str) -> dict[str, Any]:
         """TODO CP2: return the agent response and token accounting.
@@ -47,6 +51,8 @@ class BaselineAgent:
         - có thể thêm key khác, ví dụ `"prompt_tokens"`, `"mode"`
         """
         _ = user_id  # Baseline does not share memory across threads via user_id.
+        if self.langchain_agent is not None and not self.force_offline:
+            return self._reply_live(thread_id, message)
         return self._reply_offline(thread_id, message)
 
     def token_usage(self, thread_id: str) -> int:
@@ -176,6 +182,36 @@ class BaselineAgent:
             "mode": "offline",
         }
 
+    def _reply_live(self, thread_id: str, message: str) -> dict[str, Any]:
+        """Bonus B3: live path using LangChain chat model with within-thread memory only."""
+        session = self.sessions.setdefault(thread_id, SessionState())
+        session.messages.append({"role": "user", "content": message})
+
+        lc_messages = [
+            ("system", "Bạn là trợ lý AI ngắn gọn. Chỉ dùng thông tin có trong phiên hội thoại hiện tại."),
+            *[(m["role"], m["content"]) for m in session.messages],
+        ]
+        ai_msg = self.langchain_agent.invoke(lc_messages)
+        reply_text = message_text(ai_msg).strip() or "Mình đã ghi nhận."
+        session.messages.append({"role": "assistant", "content": reply_text})
+
+        provider_input_tokens = input_tokens_from_usage([ai_msg])
+        prompt_tokens = (
+            provider_input_tokens
+            if provider_input_tokens is not None
+            else sum(estimate_tokens(f"{m['role']}: {m['content']}") for m in session.messages[:-1])
+        )
+        turn_tokens = estimate_tokens(message) + estimate_tokens(reply_text)
+        session.token_usage += turn_tokens
+        session.prompt_tokens_processed += prompt_tokens
+
+        return {
+            "response": reply_text,
+            "prompt_tokens": prompt_tokens,
+            "turn_tokens": turn_tokens,
+            "mode": "live",
+        }
+
     def _maybe_build_langchain_agent(self):
         """TUỲ CHỌN (bonus live mode) — bỏ qua được nếu chỉ làm offline.
 
@@ -183,5 +219,4 @@ class BaselineAgent:
 
         Use `build_chat_model(self.config.model)` so the baseline can run with any supported provider.
         """
-
-        raise NotImplementedError
+        return build_chat_model(self.config.model)
